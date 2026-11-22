@@ -208,8 +208,11 @@ def duplicate(src_path: Path, dst_path: Path, status_file: Path, buffer_size: in
                 except OSError:
                     pass
 
-            # Sync timestamps and permissions
-            shutil.copystat(src_file, dst_file)
+            # Sync timestamps and permissions (best-effort across 9p/FAT/exFAT mounts)
+            try:
+                shutil.copystat(src_file, dst_file)
+            except OSError:
+                pass
             copied_files_this_session += 1
 
             now = time.time()

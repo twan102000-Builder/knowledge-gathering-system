@@ -65,5 +65,65 @@ class TestKnowledgeSystem(unittest.TestCase):
         self.assertEqual(summary2["imported"], 0)
         self.assertEqual(summary2["skipped_duplicates"], 2)
 
+    def test_repo_manager_security_hardening(self):
+        from pathlib import Path
+        import repo_manager
+
+        # 1. URL scheme, metadata, and redirect SSRF validation
+        import urllib.request
+        with self.assertRaises(ValueError):
+            repo_manager.validate_ingest_url("file:///etc/passwd")
+        with self.assertRaises(ValueError):
+            repo_manager.validate_ingest_url("javascript:alert(1)")
+        with self.assertRaises(ValueError):
+            repo_manager.validate_ingest_url("http://169.254.169.254/latest/meta-data/")
+        with self.assertRaises(ValueError):
+            repo_manager.validate_ingest_url("http://metadata.google.internal/computeMetadata/v1/")
+        parsed = repo_manager.validate_ingest_url("https://example.com/guide.md")
+        self.assertEqual(parsed.scheme, "https")
+        # Redirect from external URL to file:// or loopback must be blocked
+        redir_handler = repo_manager._SafeRedirectHandler(initial_is_loopback=False)
+        ext_req = urllib.request.Request("https://example.com/start")
+        with self.assertRaises(ValueError):
+            redir_handler.redirect_request(ext_req, None, 302, "Found", {}, "file:///etc/passwd")
+        with self.assertRaises(ValueError):
+            redir_handler.redirect_request(ext_req, None, 302, "Found", {}, "http://127.0.0.1:11434/api/tags")
+
+        # 2. Offline index.html must escape script breakout and XSS payloads
+        vault_root = Path(self.test_dir) / "vault_sec"
+        vault_root.mkdir()
+        repo_manager.cmd_init(vault_root)
+        evil_cat = vault_root / "07_Uncategorized_Inbox"
+        (evil_cat / "sample.md").write_text("# Sample", encoding="utf-8")
+        cat_json = vault_root / "00_Index_and_Manifests" / "catalog.json"
+        import json
+        cat_json.write_text(json.dumps({
+            "files": [{
+                "rel_path": "07_Uncategorized_Inbox/sample.md",
+                "filename": "sample.md",
+                "title": "</script><img src=x onerror=alert(1)>",
+                "category": "07_Uncategorized_Inbox",
+                "format": "MD",
+                "size_bytes": 8,
+                "size_human": "8 B",
+                "mtime": "2026-11-20",
+                "sha256": "0" * 64,
+                "source_url": "https://example.com",
+            }]
+        }), encoding="utf-8")
+        repo_manager.cmd_index(vault_root)
+        html_out = (vault_root / "00_Index_and_Manifests" / "index.html").read_text(encoding="utf-8")
+        self.assertNotIn("</script><img", html_out)
+        self.assertIn("\\u003c/script\\u003e", html_out)
+        self.assertIn("escapeHtml(", html_out)
+        self.assertIn('rel="noopener noreferrer"', html_out)
+
+        # 3. Manifest verification must reject path traversal outside repository root
+        manifest = vault_root / "00_Index_and_Manifests" / "MANIFEST.sha256"
+        manifest.write_text("0" * 64 + "  ../../../../../etc/passwd\n", encoding="utf-8")
+        with self.assertRaises(SystemExit) as ctx:
+            repo_manager.cmd_verify(vault_root)
+        self.assertEqual(ctx.exception.code, 1)
+
 if __name__ == "__main__":
     unittest.main()

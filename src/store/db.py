@@ -1,6 +1,7 @@
 import os
 import json
 import sqlite3
+from contextlib import closing, contextmanager
 from datetime import datetime
 from typing import Optional, Dict, Any, List
 
@@ -15,8 +16,15 @@ class MetadataDB:
         conn.row_factory = sqlite3.Row
         return conn
 
+    @contextmanager
+    def _session(self):
+        """Open a SQLite connection, manage transaction commit/rollback, and always close."""
+        with closing(self._get_connection()) as conn:
+            with conn:
+                yield conn
+
     def _init_db(self):
-        with self._get_connection() as conn:
+        with self._session() as conn:
             cursor = conn.cursor()
             cursor.execute("""
                 CREATE TABLE IF NOT EXISTS items (
@@ -42,7 +50,7 @@ class MetadataDB:
             conn.commit()
 
     def item_exists(self, content_hash: str) -> bool:
-        with self._get_connection() as conn:
+        with self._session() as conn:
             cursor = conn.cursor()
             cursor.execute("SELECT 1 FROM items WHERE content_hash = ?", (content_hash,))
             return cursor.fetchone() is not None
@@ -64,7 +72,7 @@ class MetadataDB:
         c_at = (created_at or datetime.now()).isoformat()
         i_at = datetime.now().isoformat()
 
-        with self._get_connection() as conn:
+        with self._session() as conn:
             cursor = conn.cursor()
             cursor.execute("""
                 INSERT INTO items (
@@ -81,7 +89,7 @@ class MetadataDB:
             return cursor.lastrowid
 
     def list_items(self, limit: int = 50, source_type: Optional[str] = None) -> List[Dict[str, Any]]:
-        with self._get_connection() as conn:
+        with self._session() as conn:
             cursor = conn.cursor()
             if source_type:
                 cursor.execute(
@@ -97,7 +105,7 @@ class MetadataDB:
             return [dict(r) for r in rows]
 
     def search_items(self, query: str) -> List[Dict[str, Any]]:
-        with self._get_connection() as conn:
+        with self._session() as conn:
             cursor = conn.cursor()
             wildcard = f"%{query}%"
             cursor.execute("""
@@ -108,7 +116,7 @@ class MetadataDB:
             return [dict(r) for r in cursor.fetchall()]
 
     def stats(self) -> Dict[str, Any]:
-        with self._get_connection() as conn:
+        with self._session() as conn:
             cursor = conn.cursor()
             cursor.execute("SELECT COUNT(*), source_type FROM items GROUP BY source_type")
             counts = {row[1]: row[0] for row in cursor.fetchall()}

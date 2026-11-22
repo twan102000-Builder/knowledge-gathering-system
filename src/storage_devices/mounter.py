@@ -6,7 +6,11 @@ from typing import Optional, Tuple
 class SafeDeviceMounter:
     def __init__(self, base_mount_dir: str = "/tmp/kgs_mounts"):
         self.base_mount_dir = base_mount_dir
-        os.makedirs(self.base_mount_dir, exist_ok=True)
+        os.makedirs(self.base_mount_dir, mode=0o700, exist_ok=True)
+        try:
+            os.chmod(self.base_mount_dir, 0o700)
+        except OSError:
+            pass
         self.has_udisksctl = shutil.which("udisksctl") is not None
 
     def mount_read_only(self, device_path: str) -> Tuple[bool, str]:
@@ -34,8 +38,10 @@ class SafeDeviceMounter:
 
         # Direct mount point directory
         dev_name = os.path.basename(device_path)
+        if not dev_name or dev_name in (".", ".."):
+            return False, f"Invalid device path: {device_path}"
         target_dir = os.path.join(self.base_mount_dir, dev_name)
-        os.makedirs(target_dir, exist_ok=True)
+        os.makedirs(target_dir, mode=0o700, exist_ok=True)
 
         # Fallback to standard mount (requires sudo or fstab permission)
         try:

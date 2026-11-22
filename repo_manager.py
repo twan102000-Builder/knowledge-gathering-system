@@ -10,6 +10,7 @@ import datetime
 import hashlib
 import html
 import html.parser
+import ipaddress
 import json
 import os
 import re
@@ -404,8 +405,13 @@ def cmd_index(repo_root: Path):
 
     (index_dir / "INDEX.md").write_text("\n".join(md_lines) + "\n", encoding="utf-8")
 
-    # Generate standalone offline searchable index.html
-    entries_json = json.dumps(entries)
+    # Generate standalone offline searchable index.html (escape script-breaking chars)
+    entries_json = (
+        json.dumps(entries)
+        .replace("&", "\\u0026")
+        .replace("<", "\\u003c")
+        .replace(">", "\\u003e")
+    )
     html_content = f"""<!DOCTYPE html>
 <html lang="en">
 <head>
@@ -512,6 +518,22 @@ const searchInput = document.getElementById('search');
 const catFilter = document.getElementById('catFilter');
 const fmtFilter = document.getElementById('fmtFilter');
 
+function escapeHtml(str) {{
+  return String(str ?? '')
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
+}}
+
+function encodeRelPath(relPath) {{
+  return String(relPath ?? '')
+    .split('/')
+    .map(seg => encodeURIComponent(seg))
+    .join('/');
+}}
+
 function render() {{
   const q = searchInput.value.toLowerCase().trim();
   const cat = catFilter.value;
@@ -534,14 +556,14 @@ function render() {{
   tbody.innerHTML = filtered.map(f => `
     <tr>
       <td>
-        <a href="../${{f.rel_path}}" target="_blank">${{f.title}}</a>
-        <div class="mono">${{f.rel_path}}</div>
+        <a href="../${{encodeRelPath(f.rel_path)}}" target="_blank" rel="noopener noreferrer">${{escapeHtml(f.title)}}</a>
+        <div class="mono">${{escapeHtml(f.rel_path)}}</div>
       </td>
-      <td>${{f.category.replace(/_/g, ' ')}}</td>
-      <td><span class="badge">${{f.format}}</span></td>
-      <td>${{f.size_human}}</td>
-      <td>${{f.mtime}}</td>
-      <td class="mono" title="${{f.sha256}}">${{f.sha256.slice(0, 12)}}</td>
+      <td>${{escapeHtml(f.category.replace(/_/g, ' '))}}</td>
+      <td><span class="badge">${{escapeHtml(f.format)}}</span></td>
+      <td>${{escapeHtml(f.size_human)}}</td>
+      <td>${{escapeHtml(f.mtime)}}</td>
+      <td class="mono" title="${{escapeHtml(f.sha256)}}">${{escapeHtml(f.sha256.slice(0, 12))}}</td>
     </tr>
   `).join('');
 }}
@@ -558,16 +580,72 @@ render();
     print(f"[+] Indexed {len(entries)} files ({human_size(total_bytes)}) -> INDEX.md, index.html, MANIFEST.sha256")
 
 
+MAX_INGEST_BYTES = 256 * 1024 * 1024  # 256 MiB safety cap against OOM on 6.3 GiB hosts
+_METADATA_HOSTS = {"metadata.google.internal", "metadata.goog", "169.254.169.254"}
+
+
+def _is_loopback_host(host: str) -> bool:
+    h = (host or "").strip("[]").lower()
+    if h == "localhost":
+        return True
+    try:
+        return ipaddress.ip_address(h).is_loopback
+    except ValueError:
+        return False
+
+
+def validate_ingest_url(url: str, *, allow_loopback: bool = True) -> urllib.parse.ParseResult:
+    """Enforce http/https-only URLs and block link-local metadata / disallowed redirects."""
+    parsed = urllib.parse.urlparse(url.strip())
+    if parsed.scheme.lower() not in ("http", "https") or not parsed.netloc:
+        raise ValueError(f"Unsupported or invalid URL scheme (only http/https allowed): {url}")
+    host = (parsed.hostname or "").lower()
+    if not host:
+        raise ValueError(f"Invalid URL host: {url}")
+    if host in _METADATA_HOSTS:
+        raise ValueError(f"Blocked metadata endpoint URL: {url}")
+    try:
+        ip_obj = ipaddress.ip_address(host)
+        if ip_obj.is_link_local or ip_obj.is_multicast or ip_obj.is_unspecified:
+            raise ValueError(f"Blocked non-unicast/link-local IP target: {url}")
+        if not allow_loopback and ip_obj.is_loopback:
+            raise ValueError(f"Blocked redirect to loopback host: {url}")
+    except ValueError as exc:
+        if "Blocked " in str(exc):
+            raise
+    if not allow_loopback and _is_loopback_host(host):
+        raise ValueError(f"Blocked redirect to loopback host: {url}")
+    return parsed
+
+
+class _SafeRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Validate every HTTP redirect target against SSRF/scheme rules."""
+
+    def __init__(self, initial_is_loopback: bool):
+        super().__init__()
+        self.initial_is_loopback = initial_is_loopback
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        resolved_url = urllib.parse.urljoin(req.full_url, newurl)
+        validate_ingest_url(resolved_url, allow_loopback=self.initial_is_loopback)
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
 def cmd_ingest(repo_root: Path, url: str, category: str, fmt: str, custom_title: str = ""):
     """
     Download a URL to local staging (/tmp/knowrepo_stage), convert/verify format,
     move to target category on ~/KnowRepo1, update metadata, and purge local temp files.
     """
+    parsed_url = validate_ingest_url(url)
     target_rel_folder = resolve_category(category)
-    target_dir = repo_root / target_rel_folder
+    repo_root_resolved = repo_root.resolve()
+    target_dir = (repo_root_resolved / target_rel_folder).resolve()
+    if not target_dir.is_relative_to(repo_root_resolved):
+        raise ValueError(f"Target category escapes repository root: {target_rel_folder}")
     target_dir.mkdir(parents=True, exist_ok=True)
 
-    os.makedirs(STAGING_DIR, exist_ok=True)
+    os.makedirs(STAGING_DIR, mode=0o700, exist_ok=True)
+    os.chmod(STAGING_DIR, 0o700)
     stage_path = Path(tempfile.mkdtemp(prefix="ingest_", dir=STAGING_DIR))
 
     try:
@@ -578,13 +656,25 @@ def cmd_ingest(repo_root: Path, url: str, category: str, fmt: str, custom_title:
                 "User-Agent": "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0 Safari/537.36"
             }
         )
-        with urllib.request.urlopen(req, timeout=60) as resp:
+        opener = urllib.request.build_opener(
+            _SafeRedirectHandler(initial_is_loopback=_is_loopback_host(parsed_url.hostname or ""))
+        )
+        with opener.open(req, timeout=60) as resp:
             content_type = resp.headers.get("Content-Type", "").lower()
-            raw_bytes = resp.read()
+            chunks = []
+            total_read = 0
+            while True:
+                chunk = resp.read(1024 * 1024)
+                if not chunk:
+                    break
+                total_read += len(chunk)
+                if total_read > MAX_INGEST_BYTES:
+                    raise ValueError(f"Download exceeds {MAX_INGEST_BYTES} byte safety cap.")
+                chunks.append(chunk)
+            raw_bytes = b"".join(chunks)
 
         # Determine requested or auto-detected format
         fmt = fmt.lower().lstrip(".")
-        parsed_url = urllib.parse.urlparse(url)
         url_basename = os.path.basename(urllib.parse.unquote(parsed_url.path))
         url_stem, url_ext = os.path.splitext(url_basename)
         url_ext = url_ext.lower().lstrip(".")
@@ -713,10 +803,19 @@ def cmd_verify(repo_root: Path):
 
     ok = 0
     failed = 0
-    index_dir = repo_root / CATEGORIES["00"]
+    repo_root_resolved = repo_root.resolve()
+    index_dir = repo_root_resolved / CATEGORIES["00"]
     for line in lines:
+        if "  " not in line:
+            print(f"[FAIL] Malformed manifest line: {line}")
+            failed += 1
+            continue
         expected_hash, rel_ref = line.split("  ", 1)
         target_path = (index_dir / rel_ref).resolve()
+        if not target_path.is_relative_to(repo_root_resolved):
+            print(f"[FAIL] Path traversal blocked in manifest: {rel_ref}")
+            failed += 1
+            continue
         if not target_path.exists():
             print(f"[FAIL] Missing file: {rel_ref}")
             failed += 1
