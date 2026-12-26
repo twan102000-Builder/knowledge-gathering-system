@@ -565,10 +565,11 @@ function escapeHtml(str) {{
     .replace(/'/g, '&#39;');
 }}
 
-function encodeRelPath(relPath) {{
-  return String(relPath ?? '')
+function safeRelPath(relPath) {{
+  if (!relPath) return '';
+  return String(relPath)
     .split('/')
-    .map(seg => encodeURIComponent(seg))
+    .map(seg => encodeURIComponent(seg).replace(/'/g, '%27'))
     .join('/');
 }}
 
@@ -594,7 +595,7 @@ function render() {{
   tbody.innerHTML = filtered.map(f => `
     <tr>
       <td>
-        <a href="../${{encodeRelPath(f.rel_path)}}" target="_blank" rel="noopener noreferrer">${{escapeHtml(f.title)}}</a>
+        <a href="../${{safeRelPath(f.rel_path)}}" target="_blank" rel="noopener noreferrer">${{escapeHtml(f.title)}}</a>
         <div class="mono">${{escapeHtml(f.rel_path)}}</div>
       </td>
       <td>${{escapeHtml((f.category || '').replace(/_/g, ' '))}}</td>
