@@ -314,11 +314,48 @@ def cmd_index(repo_root: Path):
             rel_path = fpath.relative_to(repo_root).as_posix()
             stat = fpath.stat()
             size_bytes = stat.st_size
-            mtime = datetime.datetime.fromtimestamp(stat.st_mtime).strftime("%Y-%m-%d")
+            mtime_display = datetime.datetime.fromtimestamp(stat.st_mtime).strftime("%Y-%m-%d")
+            mtime_epoch = stat.st_mtime
+
+            # Handle offloaded stubs for Mac storage conservation
+            if fname.endswith(".stub.json"):
+                try:
+                    sdata = json.loads(fpath.read_text(encoding="utf-8"))
+                    orig_name = fname[:-10]  # strip .stub.json
+                    sha256 = sdata.get("sha256", "")
+                    title = sdata.get("title", orig_name)
+                    orig_size = sdata.get("original_size", size_bytes)
+                    ext = Path(orig_name).suffix.lower().lstrip(".") or "file"
+                    category = rel_path.split("/")[0] if "/" in rel_path else "root"
+                    orig_rel = (fpath.parent / orig_name).relative_to(repo_root).as_posix()
+                    entry = {
+                        "rel_path": orig_rel,
+                        "filename": orig_name,
+                        "title": title,
+                        "category": category,
+                        "format": ext.upper(),
+                        "size_bytes": orig_size,
+                        "size_human": human_size(orig_size),
+                        "mtime": mtime_display,
+                        "mtime_epoch": mtime_epoch,
+                        "sha256": sha256,
+                        "source_url": sdata.get("archive_location", ""),
+                        "is_stub": True,
+                    }
+                    entries.append(entry)
+                    manifest_lines.append(f"{sha256}  ../{orig_rel}")
+                    continue
+                except Exception:
+                    pass
 
             # Reuse hash if file size and mtime haven't changed
             prev = existing_catalog.get(rel_path)
-            if prev and prev.get("size_bytes") == size_bytes and prev.get("mtime") == mtime and prev.get("sha256"):
+            prev_mtime_match = (
+                prev.get("mtime_epoch") == mtime_epoch
+                if prev and "mtime_epoch" in prev
+                else (prev.get("mtime") == mtime_display if prev else False)
+            )
+            if prev and prev.get("size_bytes") == size_bytes and prev_mtime_match and prev.get("sha256"):
                 sha256 = prev["sha256"]
                 source_url = prev.get("source_url", "")
                 title = prev.get("title", fname)
@@ -327,7 +364,7 @@ def cmd_index(repo_root: Path):
                 source_url = prev.get("source_url", "") if prev else ""
                 title = prev.get("title", fname) if prev else fname
 
-            category = rel_path.split("/")[0]
+            category = rel_path.split("/")[0] if "/" in rel_path else "root"
             ext = fpath.suffix.lower().lstrip(".") or "file"
 
             entry = {
@@ -338,7 +375,8 @@ def cmd_index(repo_root: Path):
                 "format": ext.upper(),
                 "size_bytes": size_bytes,
                 "size_human": human_size(size_bytes),
-                "mtime": mtime,
+                "mtime": mtime_display,
+                "mtime_epoch": mtime_epoch,
                 "sha256": sha256,
                 "source_url": source_url,
             }
@@ -407,10 +445,10 @@ def cmd_index(repo_root: Path):
 
     # Generate standalone offline searchable index.html (escape script-breaking chars)
     entries_json = (
-        json.dumps(entries)
-        .replace("&", "\\u0026")
+        json.dumps(entries, ensure_ascii=False)
         .replace("<", "\\u003c")
         .replace(">", "\\u003e")
+        .replace("&", "\\u0026")
     )
     html_content = f"""<!DOCTYPE html>
 <html lang="en">
@@ -559,11 +597,11 @@ function render() {{
         <a href="../${{encodeRelPath(f.rel_path)}}" target="_blank" rel="noopener noreferrer">${{escapeHtml(f.title)}}</a>
         <div class="mono">${{escapeHtml(f.rel_path)}}</div>
       </td>
-      <td>${{escapeHtml(f.category.replace(/_/g, ' '))}}</td>
+      <td>${{escapeHtml((f.category || '').replace(/_/g, ' '))}}</td>
       <td><span class="badge">${{escapeHtml(f.format)}}</span></td>
       <td>${{escapeHtml(f.size_human)}}</td>
       <td>${{escapeHtml(f.mtime)}}</td>
-      <td class="mono" title="${{escapeHtml(f.sha256)}}">${{escapeHtml(f.sha256.slice(0, 12))}}</td>
+      <td class="mono" title="${{escapeHtml(f.sha256)}}">${{escapeHtml((f.sha256 || '').slice(0, 12))}}</td>
     </tr>
   `).join('');
 }}
@@ -648,6 +686,8 @@ def cmd_ingest(repo_root: Path, url: str, category: str, fmt: str, custom_title:
     os.chmod(STAGING_DIR, 0o700)
     stage_path = Path(tempfile.mkdtemp(prefix="ingest_", dir=STAGING_DIR))
 
+    MAX_INGEST_BYTES = 500 * 1024 * 1024  # 500 MB safety threshold
+
     try:
         print(f"[*] Fetching: {url}")
         req = urllib.request.Request(
@@ -715,11 +755,14 @@ def cmd_ingest(repo_root: Path, url: str, category: str, fmt: str, custom_title:
             safe_name = f"{ sanitize_filename(title) }.{fmt}"
             staged_file = stage_path / safe_name
 
+            clean_title = title.replace('"', '').replace('\n', ' ').strip()
+            clean_url = url.replace('\n', '').strip()
+
             if fmt == "md":
                 header = (
                     "---\n"
-                    f"title: \"{title.replace('\"', '')}\"\n"
-                    f"source_url: \"{url}\"\n"
+                    f"title: \"{clean_title}\"\n"
+                    f"source_url: \"{clean_url}\"\n"
                     f"date_saved: \"{date_str}\"\n"
                     f"category: \"{target_rel_folder}\"\n"
                     "---\n\n"
@@ -728,8 +771,8 @@ def cmd_ingest(repo_root: Path, url: str, category: str, fmt: str, custom_title:
                 staged_file.write_text(header + converted, encoding="utf-8")
             else:
                 header = (
-                    f"TITLE: {title}\n"
-                    f"SOURCE: {url}\n"
+                    f"TITLE: {clean_title}\n"
+                    f"SOURCE: {clean_url}\n"
                     f"DATE SAVED: {date_str}\n"
                     f"CATEGORY: {target_rel_folder}\n"
                     + ("=" * 72) + "\n\n"
@@ -817,6 +860,16 @@ def cmd_verify(repo_root: Path):
             failed += 1
             continue
         if not target_path.exists():
+            # Check if file has been safely offloaded to an archived stub (.stub.json)
+            stub_path = target_path.with_name(f"{target_path.name}.stub.json")
+            if stub_path.exists():
+                try:
+                    sdata = json.loads(stub_path.read_text(encoding="utf-8"))
+                    if sdata.get("sha256") == expected_hash:
+                        ok += 1
+                        continue
+                except Exception:
+                    pass
             print(f"[FAIL] Missing file: {rel_ref}")
             failed += 1
             continue
