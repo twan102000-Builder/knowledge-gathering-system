@@ -24,7 +24,7 @@ class MetadataDB:
         finally:
             conn.close()
 
-    @contextmanager
+    @contextlib.contextmanager
     def _session(self):
         """Open a SQLite connection, manage transaction commit/rollback, and always close."""
         with closing(self._get_connection()) as conn:
